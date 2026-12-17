@@ -74,6 +74,8 @@ type wsFrame struct {
 type wsBridge struct {
 	s      *Server
 	client *websocket.Conn
+	// daemonID is the multica daemon id named on the handshake.
+	daemonID string
 
 	// upstreamMu guards upstreams: the client pump dials a workspace's socket
 	// after the handshake when a frame names a runtime the registry had not
@@ -98,6 +100,7 @@ type wsBridge struct {
 }
 
 func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
+	physicalID := requestDaemonID(r)
 	ids := wsRuntimeIDs(r)
 	if len(ids) == 0 {
 		writeError(w, http.StatusBadRequest, "runtime_ids is required")
@@ -141,13 +144,14 @@ func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred dae
 			_ = c.Close()
 		}
 		// Upgrade already wrote the HTTP error.
-		s.log.Warn("daemon websocket upgrade failed", "daemon_id", cred.DaemonID, "err", err)
+		s.log.Warn("daemon websocket upgrade failed", "daemon_id", physicalID, "err", err)
 		return
 	}
 
 	bridge := &wsBridge{
 		s:         s,
 		client:    client,
+		daemonID:  physicalID,
 		upstreams: upstreams,
 		dialWS: func(workspaceID string, runtimeIDs []string) (*websocket.Conn, error) {
 			return s.dialDaemonWS(workspaceID, runtimeIDs, r.Header)
@@ -305,12 +309,12 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 	for {
 		kind, raw, err := b.client.ReadMessage()
 		if err != nil {
-			b.s.log.Info("daemon websocket client closed", "daemon_id", cred.DaemonID, "err", err)
+			b.s.log.Info("daemon websocket client closed", "daemon_id", b.daemonID, "err", err)
 			return
 		}
 		var frame wsFrame
 		if json.Unmarshal(raw, &frame) != nil {
-			b.s.log.Debug("daemon websocket frame unreadable", "daemon_id", cred.DaemonID)
+			b.s.log.Debug("daemon websocket frame unreadable", "daemon_id", b.daemonID)
 			continue
 		}
 		switch frame.Type {
@@ -318,17 +322,17 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 			// Identity rewriting and RPC interception are the next step; a
 			// verbatim forward would leak the daemon's own id or move claims
 			// past the dispatcher.
-			b.s.log.Debug("daemon websocket frame held", "daemon_id", cred.DaemonID, "type", frame.Type)
+			b.s.log.Debug("daemon websocket frame held", "daemon_id", b.daemonID, "type", frame.Type)
 			continue
 		}
 		workspaceID, ok := b.frameWorkspace(frame)
 		if !ok {
-			b.s.log.Debug("daemon websocket frame unrouted", "daemon_id", cred.DaemonID, "type", frame.Type)
+			b.s.log.Debug("daemon websocket frame unrouted", "daemon_id", b.daemonID, "type", frame.Type)
 			continue
 		}
 		if !b.forward(workspaceID, frame, kind, raw, cred, stop) {
 			b.s.log.Debug("daemon websocket frame dropped: no upstream",
-				"daemon_id", cred.DaemonID, "type", frame.Type, "workspace_id", workspaceID)
+				"daemon_id", b.daemonID, "type", frame.Type, "workspace_id", workspaceID)
 			continue
 		}
 	}
@@ -363,7 +367,7 @@ func (b *wsBridge) forward(workspaceID string, frame wsFrame, kind int, raw []by
 		// Forget it and re-dial instead of tearing down the daemon connection,
 		// which spans every workspace and would take the others with it.
 		b.s.log.Info("daemon websocket upstream write failed",
-			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+			"daemon_id", b.daemonID, "workspace_id", workspaceID, "err", err)
 		b.dropUpstream(workspaceID, conn)
 	}
 	return false
@@ -380,7 +384,7 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	// another workspace's upstream token.
 	if !cred.Allows(workspaceID) {
 		b.s.log.Debug("daemon websocket frame outside the credential",
-			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "type", frame.Type)
+			"daemon_id", b.daemonID, "workspace_id", workspaceID, "type", frame.Type)
 		return nil
 	}
 	b.upstreamMu.Lock()
@@ -402,7 +406,7 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	dialed, err := b.dialWS(workspaceID, []string{runtimeID})
 	if err != nil {
 		b.s.log.Debug("daemon websocket upstream unavailable",
-			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+			"daemon_id", b.daemonID, "workspace_id", workspaceID, "err", err)
 		b.upstreamMu.Lock()
 		b.dialFail[workspaceID] = time.Now()
 		b.upstreamMu.Unlock()
@@ -519,7 +523,7 @@ func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred d
 			// connection spans every workspace, so closing it here would take
 			// the healthy ones down too. The next frame re-dials.
 			b.s.log.Info("daemon websocket upstream closed",
-				"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+				"daemon_id", b.daemonID, "workspace_id", workspaceID, "err", err)
 			b.dropUpstream(workspaceID, conn)
 			return
 		}
@@ -533,11 +537,11 @@ func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred d
 			// Relaying it here would put one daemon's answer on another's beat.
 			if rid := frameRuntimeID(frame.Payload); rid != "" && !b.serves(rid) {
 				b.s.log.Debug("daemon websocket upstream frame for another runtime",
-					"daemon_id", cred.DaemonID, "runtime_id", rid, "type", frame.Type)
+					"daemon_id", b.daemonID, "runtime_id", rid, "type", frame.Type)
 				continue
 			}
 			if frame.Type == "daemon:heartbeat_ack" {
-				if payload, changed := b.rewriteHeartbeatAck(cred, workspaceID, conn, frame.Payload); changed {
+				if payload, changed := b.rewriteHeartbeatAck(workspaceID, conn, frame.Payload); changed {
 					frame.Payload = payload
 					if encoded, err := json.Marshal(frame); err == nil {
 						raw = encoded
@@ -551,7 +555,7 @@ func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred d
 		b.writeMu.Unlock()
 		if err != nil {
 			b.s.log.Info("daemon websocket client write failed",
-				"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+				"daemon_id", b.daemonID, "workspace_id", workspaceID, "err", err)
 			return
 		}
 	}
@@ -582,7 +586,7 @@ func (b *wsBridge) frameWorkspace(frame wsFrame) (string, bool) {
 // rewriteHeartbeatAck folds the three shared-runtime fan-outs into a websocket
 // heartbeat answer, exactly as the HTTP path does: the server's pending work is
 // recorded for the row and every other backer receives it on its next answer.
-func (b *wsBridge) rewriteHeartbeatAck(cred daemonauth.Credential, workspaceID string, conn *websocket.Conn, payload json.RawMessage) (json.RawMessage, bool) {
+func (b *wsBridge) rewriteHeartbeatAck(workspaceID string, conn *websocket.Conn, payload json.RawMessage) (json.RawMessage, bool) {
 	if len(payload) == 0 {
 		return nil, false
 	}
@@ -616,7 +620,7 @@ func (b *wsBridge) rewriteHeartbeatAck(cred daemonauth.Credential, workspaceID s
 		return nil, false
 	}
 	request := mustJSON(map[string]string{"runtime_id": runtimeID})
-	out := b.s.heartbeatAnswer(cred, workspaceID, request, downstream)
+	out := b.s.heartbeatAnswer(b.daemonID, workspaceID, request, downstream)
 	if !stripped && bytes.Equal(out, downstream) {
 		return nil, false
 	}

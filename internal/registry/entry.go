@@ -102,10 +102,10 @@ func (e TaskEntry) Assigned() bool {
 
 // Daemon is one long-lived multica daemon registered to Foreman.
 //
-// ID is the operator identity from the daemon credential set; it is the key
-// Foreman schedules by. DeclaredID is the daemon_id the daemon itself sends.
-// Both live only in Foreman: every upstream request carries Foreman's own
-// daemon identity instead.
+// ID is the physical daemon identity derived from the daemon_id the client
+// declares. DeclaredID preserves that client identity. Both live only in
+// Foreman: every upstream request carries Foreman's own daemon identity
+// instead.
 type Daemon struct {
 	ID           string             `json:"id"`
 	DeclaredID   string             `json:"declared_id"`

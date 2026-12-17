@@ -47,6 +47,7 @@ type modelRound struct {
 // A report belonging to an active fan-out round is stored and answered 200
 // locally; otherwise the report is a normal upstream report and is forwarded.
 func (s *Server) handleModelResult(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, workspaceID, runtimeID, requestID string) {
+	physicalID := requestDaemonID(r)
 	if r.ContentLength > maxInspectBody {
 		// A catalog too large to inspect still belongs to a live request. Let
 		// the transparent path forward it; the server's request completes from
@@ -58,17 +59,19 @@ func (s *Server) handleModelResult(w http.ResponseWriter, r *http.Request, cred 
 	if !ok {
 		return
 	}
-	daemonID := daemonKey(cred.DaemonID, workspaceID)
-	// Every report feeds the daemon's own model matrix, round or not. The
-	// update is held-only so a report that crosses a deregister cannot add the
-	// departed runtime back.
-	held := s.reg.DaemonHoldsRuntime(daemonID, runtimeID)
-	s.observeModelResult(daemonID, workspaceID, runtimeID, body)
+	daemonID := daemonKey(physicalID, workspaceID)
+	held := physicalID != "" && s.reg.DaemonHoldsRuntime(daemonID, runtimeID)
+	if physicalID != "" {
+		// Every report feeds the daemon's own model matrix, round or not. The
+		// update is held-only so a report that crosses a deregister cannot add
+		// the departed runtime back.
+		s.observeModelResult(daemonID, workspaceID, runtimeID, body)
+	}
 
 	key := modelRoundKey(workspaceID, runtimeID)
 	s.modelMu.Lock()
 	round := s.modelRounds[key]
-	if round != nil && round.requestID == requestID {
+	if round != nil && round.requestID == requestID && physicalID != "" {
 		if held {
 			if _, reported := round.results[daemonID]; !reported {
 				round.results[daemonID] = append(json.RawMessage(nil), body...)
@@ -112,7 +115,7 @@ func (s *Server) handleModelResult(w http.ResponseWriter, r *http.Request, cred 
 // startModelRound registers the pending model list request for a runtime and
 // snapshots its online backers. A newer request for the same runtime
 // supersedes an older one.
-func (s *Server) startModelRound(cred daemonauth.Credential, workspaceID, runtimeID, requestID string) {
+func (s *Server) startModelRound(physicalID, workspaceID, runtimeID, requestID string) {
 	identity, ok := s.identities[workspaceID]
 	if !ok {
 		return
@@ -122,7 +125,7 @@ func (s *Server) startModelRound(cred daemonauth.Credential, workspaceID, runtim
 	for _, daemonID := range backers {
 		expected[daemonID] = struct{}{}
 	}
-	trigger := daemonKey(cred.DaemonID, workspaceID)
+	trigger := daemonKey(physicalID, workspaceID)
 	expected[trigger] = struct{}{}
 
 	key := modelRoundKey(workspaceID, runtimeID)
@@ -166,8 +169,8 @@ func (s *Server) startModelRound(cred daemonauth.Credential, workspaceID, runtim
 // shared runtime row needs beyond the server's per-request queue: the model
 // list question is fanned out to every backer, and a CLI update the server
 // popped for one daemon is replayed to the rest.
-func (s *Server) heartbeatAnswer(cred daemonauth.Credential, workspaceID string, requestBody, responseBody []byte) []byte {
-	if len(requestBody) == 0 || len(responseBody) == 0 {
+func (s *Server) heartbeatAnswer(physicalID, workspaceID string, requestBody, responseBody []byte) []byte {
+	if physicalID == "" || len(requestBody) == 0 || len(responseBody) == 0 {
 		return responseBody
 	}
 	var req struct {
@@ -189,9 +192,9 @@ func (s *Server) heartbeatAnswer(cred daemonauth.Credential, workspaceID string,
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(raw, &pending) == nil && pending.ID != "" {
-			s.startModelRound(cred, workspaceID, req.RuntimeID, pending.ID)
+			s.startModelRound(physicalID, workspaceID, req.RuntimeID, pending.ID)
 		}
-	} else if inject := s.modelInjection(cred, workspaceID, req.RuntimeID); inject != "" {
+	} else if inject := s.modelInjection(physicalID, workspaceID, req.RuntimeID); inject != "" {
 		fields["pending_model_list"] = mustJSON(map[string]string{"id": inject})
 		changed = true
 	}
@@ -200,15 +203,15 @@ func (s *Server) heartbeatAnswer(cred daemonauth.Credential, workspaceID string,
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(raw, &pending) == nil && pending.ID != "" {
-			s.startSkillRound(cred, workspaceID, req.RuntimeID, pending.ID)
+			s.startSkillRound(physicalID, workspaceID, req.RuntimeID, pending.ID)
 		}
-	} else if id := s.skillInjection(cred, workspaceID, req.RuntimeID); id != "" {
+	} else if id := s.skillInjection(physicalID, workspaceID, req.RuntimeID); id != "" {
 		fields["pending_local_skills"] = mustJSON(map[string]string{"id": id})
 		changed = true
 	}
 	if raw, ok := fields["pending_update"]; ok && !isJSONNull(raw) {
-		s.startUpdateReplay(cred, workspaceID, req.RuntimeID, raw)
-	} else if payload := s.updateReplay(cred, workspaceID, req.RuntimeID); payload != nil {
+		s.startUpdateReplay(physicalID, workspaceID, req.RuntimeID, raw)
+	} else if payload := s.updateReplay(physicalID, workspaceID, req.RuntimeID); payload != nil {
 		fields["pending_update"] = payload
 		changed = true
 	}
@@ -224,14 +227,14 @@ func (s *Server) heartbeatAnswer(cred daemonauth.Credential, workspaceID string,
 
 // modelInjection answers the round's request id when this daemon still owes a
 // report.
-func (s *Server) modelInjection(cred daemonauth.Credential, workspaceID, runtimeID string) string {
+func (s *Server) modelInjection(physicalID, workspaceID, runtimeID string) string {
 	s.modelMu.Lock()
 	defer s.modelMu.Unlock()
 	round := s.modelRounds[modelRoundKey(workspaceID, runtimeID)]
 	if round == nil {
 		return ""
 	}
-	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	daemonID := daemonKey(physicalID, workspaceID)
 	if _, reported := round.results[daemonID]; reported {
 		return ""
 	}
@@ -361,7 +364,7 @@ func isJSONNull(raw json.RawMessage) bool {
 
 // startUpdateReplay records the update one daemon just popped so the rest of
 // the row's backers receive it on their next heartbeat.
-func (s *Server) startUpdateReplay(cred daemonauth.Credential, workspaceID, runtimeID string, payload json.RawMessage) {
+func (s *Server) startUpdateReplay(physicalID, workspaceID, runtimeID string, payload json.RawMessage) {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 	round := s.updateRounds[runtimeID]
@@ -371,13 +374,13 @@ func (s *Server) startUpdateReplay(cred daemonauth.Credential, workspaceID, runt
 	}
 	round.payload = append(round.payload[:0], payload...)
 	round.expires = s.now().Add(updateReplayTTL)
-	round.served[daemonKey(cred.DaemonID, workspaceID)] = true
+	round.served[daemonKey(physicalID, workspaceID)] = true
 	s.pruneUpdateRoundsLocked()
 }
 
 // updateReplay answers the payload for a daemon that has not seen this round
 // yet, and drops the round once every online backer has.
-func (s *Server) updateReplay(cred daemonauth.Credential, workspaceID, runtimeID string) json.RawMessage {
+func (s *Server) updateReplay(physicalID, workspaceID, runtimeID string) json.RawMessage {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 	round := s.updateRounds[runtimeID]
@@ -388,7 +391,7 @@ func (s *Server) updateReplay(cred daemonauth.Credential, workspaceID, runtimeID
 		delete(s.updateRounds, runtimeID)
 		return nil
 	}
-	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	daemonID := daemonKey(physicalID, workspaceID)
 	if round.served[daemonID] {
 		return nil
 	}

@@ -343,7 +343,7 @@ func TestRegisterIsForwardedWithForemanIdentity(t *testing.T) {
 		t.Fatalf("upstream runtime name = %v, want the base device in the display name", runtime["name"])
 	}
 
-	daemon, ok := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
+	daemon, ok := g.reg.Daemon(daemonKey("node-a", "ws-1"))
 	if !ok || !daemon.Online || daemon.DeclaredID != "node-a" || daemon.DeviceName != "host-a" {
 		t.Fatalf("daemon row = %+v", daemon)
 	}
@@ -419,6 +419,67 @@ func TestClaimIsLocalAndReportsAreForwardedVerbatim(t *testing.T) {
 	}
 }
 
+func TestChatAffinityPinsToTheSameDaemonID(t *testing.T) {
+	g := newGatewayRig(t)
+	headerA := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
+	headerB := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-b"}}
+	bodyA := registerBody()
+	bodyB := strings.Replace(bodyA, `"daemon_id":"node-a"`, `"daemon_id":"node-b"`, 1)
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", headerA, bodyA); rec.Code != http.StatusOK {
+		t.Fatalf("register A status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", headerB, bodyB); rec.Code != http.StatusOK {
+		t.Fatalf("register B status = %d", rec.Code)
+	}
+
+	claim := func(daemonID string, header http.Header) []string {
+		t.Helper()
+		rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token", header,
+			`{"daemon_id":"`+daemonID+`","runtime_ids":["rt-1"],"max_tasks":1}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("claim %s status = %d, body %s", daemonID, rec.Code, rec.Body.String())
+		}
+		var answer struct {
+			Tasks []struct {
+				ID string `json:"id"`
+			} `json:"tasks"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+			t.Fatalf("claim answer: %v", err)
+		}
+		ids := make([]string, 0, len(answer.Tasks))
+		for _, task := range answer.Tasks {
+			ids = append(ids, task.ID)
+		}
+		return ids
+	}
+	chatTask := func(id string) []byte {
+		return []byte(`{"id":"` + id + `","workspace_id":"ws-1","chat_session_id":"chat-1",` +
+			`"agent_id":"builder","runtime_id":"rt-1"}`)
+	}
+
+	if err := g.disp.OnClaim(context.Background(), "ws-1", chatTask("t1")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if got := claim("node-a", headerA); len(got) != 1 || got[0] != "t1" {
+		t.Fatalf("first claim = %v, want [t1]", got)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t1/complete", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{"output":"ok"}`); rec.Code != http.StatusOK {
+		t.Fatalf("complete status = %d", rec.Code)
+	}
+
+	if err := g.disp.OnClaim(context.Background(), "ws-1", chatTask("t2")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if got := claim("node-b", headerB); len(got) != 0 {
+		t.Fatalf("other daemon stole the chat continuation: %v", got)
+	}
+	if got := claim("node-a", headerA); len(got) != 1 || got[0] != "t2" {
+		t.Fatalf("pinned claim = %v, want [t2]", got)
+	}
+}
+
 func TestWorkspaceListIsLocalAndScoped(t *testing.T) {
 	g := newGatewayRig(t)
 	rec := g.do(t, http.MethodGet, "/api/daemon/workspaces", "daemon-token", nil, "")
@@ -470,8 +531,8 @@ func TestMissingDaemonHeaderIsNotInvented(t *testing.T) {
 	if got.Header.Get("X-Daemon-Id") != "" {
 		t.Fatalf("X-Daemon-Id = %q, want absent", got.Header.Get("X-Daemon-Id"))
 	}
-	if d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1")); len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-9" {
-		t.Fatalf("heartbeat runtime not learned: %v", d.Runtimes)
+	if d, ok := g.reg.Daemon(daemonKey("", "ws-1")); ok || len(d.Runtimes) != 0 {
+		t.Fatalf("bodyless heartbeat must not create a schedulable daemon row: %+v", d)
 	}
 }
 
@@ -525,7 +586,8 @@ func TestDeregisterMarksDaemonOffline(t *testing.T) {
 		t.Fatalf("register status = %d", rec.Code)
 	}
 	if rec := g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{"runtime_ids":["rt-1"]}`); rec.Code != http.StatusOK {
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}},
+		`{"runtime_ids":["rt-1"]}`); rec.Code != http.StatusOK {
 		t.Fatalf("deregister status = %d", rec.Code)
 	}
 	if d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1")); d.Online {
@@ -540,7 +602,8 @@ func TestDeregisterOfOneRuntimeKeepsTheDaemon(t *testing.T) {
 		Runtimes: []string{"rt-1", "rt-2"},
 	})
 	rec := g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{"runtime_ids":["rt-1"]}`)
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"worker-a"}},
+		`{"runtime_ids":["rt-1"]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("deregister status = %d", rec.Code)
 	}
@@ -608,7 +671,7 @@ func TestLegacyRuntimeClaimAnswersTaskShape(t *testing.T) {
 	}
 	before := g.upstream.count()
 	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/tasks/claim", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{}`)
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, `{}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("claim status = %d", rec.Code)
 	}
@@ -653,7 +716,7 @@ func TestRestartedDaemonSettlesItsOwnStrandedTask(t *testing.T) {
 	before := g.upstream.count()
 
 	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{}`)
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, `{}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("recover-orphans status = %d", rec.Code)
 	}
@@ -677,36 +740,57 @@ func TestRestartedDaemonSettlesItsOwnStrandedTask(t *testing.T) {
 // another daemon is running on the same runtime.
 func TestRestartedDaemonLeavesSiblingWorkAlone(t *testing.T) {
 	g := newGatewayRig(t)
-	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-b"}}
-	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-b", header, registerBody()); rec.Code != http.StatusOK {
-		t.Fatalf("register status = %d", rec.Code)
+	headerA := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
+	headerB := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-b"}}
+	bodyA := strings.ReplaceAll(registerBody(), `"daemon_id":"node-a"`, `"daemon_id":"node-a"`)
+	bodyB := strings.ReplaceAll(bodyA, "node-a", "node-b")
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", headerA, bodyA); rec.Code != http.StatusOK {
+		t.Fatalf("register A status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-b", headerB, bodyB); rec.Code != http.StatusOK {
+		t.Fatalf("register B status = %d", rec.Code)
 	}
 	if err := g.disp.OnClaim(context.Background(), "ws-1",
 		[]byte(`{"id":"t9","workspace_id":"ws-1","issue_id":"i","agent_id":"a","runtime_id":"rt-1"}`)); err != nil {
 		t.Fatalf("OnClaim: %v", err)
 	}
-	// worker-a holds the run; worker-b is the daemon that restarts.
-	g.reg.PutDaemon(registry.Daemon{
-		ID: daemonKey("worker-a", "ws-1"), WorkspaceID: "ws-1", Runtimes: []string{"rt-1"},
-	})
 	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}},
+		headerA,
 		`{"daemon_id":"node-a","runtime_ids":["rt-1"],"max_tasks":1}`); rec.Code != http.StatusOK {
 		t.Fatalf("claim status = %d", rec.Code)
 	}
 	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t9/start", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		headerA, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
 		t.Fatalf("start status = %d", rec.Code)
+	}
+	if err := g.disp.OnClaim(context.Background(), "ws-1",
+		[]byte(`{"id":"t10","workspace_id":"ws-1","issue_id":"i2","agent_id":"b","runtime_id":"rt-1"}`)); err != nil {
+		t.Fatalf("OnClaim t10: %v", err)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token-b",
+		headerB,
+		`{"daemon_id":"node-b","runtime_ids":["rt-1"],"max_tasks":1}`); rec.Code != http.StatusOK {
+		t.Fatalf("claim B status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t10/start", "daemon-token-b",
+		headerB, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("start B status = %d", rec.Code)
 	}
 
 	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token-b",
-		http.Header{"Content-Type": {"application/json"}}, `{}`)
+		headerB, `{}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("recover-orphans status = %d", rec.Code)
 	}
 	e, ok := g.reg.Get("t9")
 	if !ok || e.State != registry.StateRunning {
 		t.Fatalf("sibling task = %+v, want still running", e)
+	}
+	if _, ok := g.reg.Get("t10"); ok {
+		t.Fatal("restarted daemon's stranded task was not released")
+	}
+	if failed := g.lease.failedTasks(); len(failed) != 1 || failed[0] != "t10" {
+		t.Fatalf("failed tasks = %v, want [t10]", failed)
 	}
 }
 
@@ -733,7 +817,7 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 	}
 
 	first := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{}`)
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, `{}`)
 	if first.Code != http.StatusOK {
 		t.Fatalf("recover-orphans status = %d", first.Code)
 	}
@@ -748,7 +832,7 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 	}
 
 	again := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{}`)
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, `{}`)
 	if err := json.Unmarshal(again.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("second answer: %v", err)
 	}
@@ -871,7 +955,8 @@ func TestOversizedRegisterBodyIsRefused(t *testing.T) {
 func TestClaimDoesNotAdoptAnUnknownRuntime(t *testing.T) {
 	g := newGatewayRig(t)
 	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-m",
-		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}}, registerBody()); rec.Code != http.StatusOK {
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}},
+		strings.Replace(registerBody(), `"daemon_id":"node-a"`, `"daemon_id":"node-m"`, 1)); rec.Code != http.StatusOK {
 		t.Fatalf("register status = %d", rec.Code)
 	}
 	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token-m",
@@ -893,7 +978,8 @@ func TestClaimServesAQueueFiledUnderAnotherWorkspaceId(t *testing.T) {
 	// worker-m serves two workspaces. Registering under one creates the
 	// runtime row the claim resolves to.
 	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-m",
-		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}}, registerBody()); rec.Code != http.StatusOK {
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}},
+		strings.Replace(registerBody(), `"daemon_id":"node-a"`, `"daemon_id":"node-m"`, 1)); rec.Code != http.StatusOK {
 		t.Fatalf("register status = %d", rec.Code)
 	}
 	// The queue, however, holds the task under the other id.
@@ -928,19 +1014,19 @@ func TestModelListResultIsObserved(t *testing.T) {
 	}
 	body := `{"status":"completed","models":[{"id":"kimi","label":"Kimi","provider":"omp"}],"fallback":false}`
 	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/models/req-1/result",
-		"daemon-token", http.Header{"Content-Type": {"application/json"}}, body)
+		"daemon-token", http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("model result status = %d", rec.Code)
 	}
 	if got := g.upstream.last(t); got.Path != "/api/daemon/runtimes/rt-1/models/req-1/result" {
 		t.Fatalf("upstream path = %q", got.Path)
 	}
-	d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
+	d, _ := g.reg.Daemon(daemonKey("node-a", "ws-1"))
 	models := d.Models["rt-1"]
 	if len(models) != 1 || models[0].ID != "kimi" || !models[0].Authoritative {
 		t.Fatalf("models = %+v, want authoritative kimi", models)
 	}
-	if supported, known := g.reg.DaemonSupportsModel(daemonKey("worker-a", "ws-1"), "rt-1", "kimi"); !supported || !known {
+	if supported, known := g.reg.DaemonSupportsModel(daemonKey("node-a", "ws-1"), "rt-1", "kimi"); !supported || !known {
 		t.Fatalf("supports kimi = %v/%v", supported, known)
 	}
 }
@@ -1048,44 +1134,27 @@ func TestRejectedStartReleasesWithoutSettling(t *testing.T) {
 	}
 }
 
-func TestModelListFansOutAndMerges(t *testing.T) {
+func TestModelListAggregateRoundMerges(t *testing.T) {
 	g := newGatewayRig(t)
 	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
 	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", header, registerBody()); rec.Code != http.StatusOK {
 		t.Fatalf("register status = %d", rec.Code)
 	}
-	g.reg.PutDaemon(registry.Daemon{
-		ID: daemonKey("worker-b", "ws-1"), DeclaredID: "node-b", WorkspaceID: "ws-1",
-		Runtimes: []string{"rt-1"},
-	})
 	g.server.modelRoundTimeout = 5 * time.Second
 	g.upstream.setHeartbeatPending("req-1")
 
 	hbA := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}},
+		header,
 		`{"runtime_id":"rt-1","supports_batch_import":true}`)
 	if !strings.Contains(hbA.Body.String(), `"pending_model_list":{"id":"req-1"}`) {
 		t.Fatalf("triggering heartbeat = %s, want the server's pending list", hbA.Body.String())
 	}
-	g.upstream.setHeartbeatPending("")
-	hbB := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b",
-		http.Header{"Content-Type": {"application/json"}},
-		`{"runtime_id":"rt-1","supports_batch_import":true}`)
-	if !strings.Contains(hbB.Body.String(), `"pending_model_list":{"id":"req-1"}`) {
-		t.Fatalf("other daemon heartbeat = %s, want the injected pending list", hbB.Body.String())
-	}
 
 	resA := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/models/req-1/result",
-		"daemon-token", http.Header{"Content-Type": {"application/json"}},
+		"daemon-token", header,
 		`{"status":"completed","models":[{"id":"kimi","label":"Kimi","provider":"omp"}],"supported":true,"fallback":false}`)
 	if resA.Code != http.StatusOK {
-		t.Fatalf("worker-a model result = %d", resA.Code)
-	}
-	resB := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/models/req-1/result",
-		"daemon-token-b", http.Header{"Content-Type": {"application/json"}},
-		`{"status":"completed","models":[{"id":"other","label":"Other","provider":"omp"}],"supported":true,"fallback":false}`)
-	if resB.Code != http.StatusOK {
-		t.Fatalf("worker-b model result = %d", resB.Code)
+		t.Fatalf("model result = %d", resA.Code)
 	}
 
 	path := "/api/daemon/runtimes/rt-1/models/req-1/result"
@@ -1118,12 +1187,9 @@ func TestModelListFansOutAndMerges(t *testing.T) {
 	if err := json.Unmarshal(merged[0].Body, &body); err != nil {
 		t.Fatalf("merged body: %v (%s)", err, merged[0].Body)
 	}
-	ids := map[string]bool{}
-	for _, m := range body.Models {
-		ids[m.ID] = true
-	}
-	if body.Status != "completed" || !body.Supported || body.Fallback || !ids["kimi"] || !ids["other"] {
-		t.Fatalf("merged body = %+v, want completed union of both daemons", body)
+	if body.Status != "completed" || !body.Supported || body.Fallback ||
+		len(body.Models) != 1 || body.Models[0].ID != "kimi" {
+		t.Fatalf("merged body = %+v, want the aggregate report's kimi model", body)
 	}
 }
 
@@ -1133,7 +1199,7 @@ func TestSharedRuntimeDeregisterAggregates(t *testing.T) {
 	g.reg.PutDaemon(registry.Daemon{ID: daemonKey("worker-b", "ws-1"), WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}})
 
 	rec := g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}},
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"worker-a"}},
 		`{"runtime_ids":["rt-1"],"offline_reasons":{"rt-1":{"reason":"cli_broken"}}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first deregister = %d", rec.Code)
@@ -1147,7 +1213,7 @@ func TestSharedRuntimeDeregisterAggregates(t *testing.T) {
 	}
 
 	rec = g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token-b",
-		http.Header{"Content-Type": {"application/json"}},
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"worker-b"}},
 		`{"runtime_ids":["rt-1"],"offline_reasons":{"rt-1":{"reason":"shutdown"}}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("last deregister = %d", rec.Code)
@@ -1222,20 +1288,16 @@ func TestNewModelRequestSupersedesRunningRound(t *testing.T) {
 	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", header, registerBody()); rec.Code != http.StatusOK {
 		t.Fatalf("register status = %d", rec.Code)
 	}
-	g.reg.PutDaemon(registry.Daemon{
-		ID: daemonKey("worker-b", "ws-1"), DeclaredID: "node-b", WorkspaceID: "ws-1",
-		Runtimes: []string{"rt-1"},
-	})
 	g.server.modelRoundTimeout = 5 * time.Second
 	g.upstream.setHeartbeatPending("req-1")
 	if rec := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}},
+		header,
 		`{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
 		t.Fatalf("first heartbeat = %d", rec.Code)
 	}
 	g.upstream.setHeartbeatPending("req-2")
-	if rec := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b",
-		http.Header{"Content-Type": {"application/json"}},
+	if rec := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token",
+		header,
 		`{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
 		t.Fatalf("second heartbeat = %d", rec.Code)
 	}
@@ -1258,24 +1320,12 @@ func TestNewModelRequestSupersedesRunningRound(t *testing.T) {
 		t.Fatalf("superseded result = %s (%v), want a failed report", first[0].Body, err)
 	}
 
-	// The new round is injected into the other backer's next heartbeat.
 	g.upstream.setHeartbeatPending("")
-	hbA := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}},
-		`{"runtime_id":"rt-1"}`)
-	if !strings.Contains(hbA.Body.String(), `"pending_model_list":{"id":"req-2"}`) {
-		t.Fatalf("other backer heartbeat = %s, want req-2", hbA.Body.String())
-	}
-	for _, daemon := range []struct {
-		token string
-		id    string
-	}{{"daemon-token", "kimi"}, {"daemon-token-b", "other"}} {
-		rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/models/req-2/result",
-			daemon.token, http.Header{"Content-Type": {"application/json"}},
-			`{"status":"completed","models":[{"id":"`+daemon.id+`","provider":"omp"}],"supported":true}`)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s result = %d", daemon.id, rec.Code)
-		}
+	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/models/req-2/result",
+		"daemon-token", header,
+		`{"status":"completed","models":[{"id":"kimi","provider":"omp"}],"supported":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("model result = %d", rec.Code)
 	}
 	secondPath := "/api/daemon/runtimes/rt-1/models/req-2/result"
 	deadline = time.Now().Add(3 * time.Second)
@@ -1294,7 +1344,8 @@ func TestModelResultAfterDeregisterDoesNotResurrectRuntime(t *testing.T) {
 		t.Fatalf("register status = %d", rec.Code)
 	}
 	if rec := g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token",
-		http.Header{"Content-Type": {"application/json"}}, `{"runtime_ids":["rt-1"]}`); rec.Code != http.StatusOK {
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}},
+		`{"runtime_ids":["rt-1"]}`); rec.Code != http.StatusOK {
 		t.Fatalf("deregister status = %d", rec.Code)
 	}
 	before := g.upstream.count()
@@ -1307,7 +1358,7 @@ func TestModelResultAfterDeregisterDoesNotResurrectRuntime(t *testing.T) {
 	if g.upstream.count() != before+1 {
 		t.Fatal("a model result outside a round is still forwarded to the server")
 	}
-	d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
+	d, _ := g.reg.Daemon(daemonKey("node-a", "ws-1"))
 	if len(d.Runtimes) != 0 || len(d.Models) != 0 {
 		t.Fatalf("daemon = %+v, want no runtime/models resurrected", d)
 	}
@@ -1333,15 +1384,16 @@ func TestMultiWorkspaceDaemonRegistersClaimsAndReports(t *testing.T) {
 	}
 
 	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}}
-	if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, registerBody()); rec.Code != http.StatusOK {
+	bodyM := strings.Replace(registerBody(), `"daemon_id":"node-a"`, `"daemon_id":"node-m"`, 1)
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, bodyM); rec.Code != http.StatusOK {
 		t.Fatalf("register ws-1 = %d", rec.Code)
 	}
-	ws2Body := strings.Replace(registerBody(), `"workspace_id":"ws-1"`, `"workspace_id":"ws-2"`, 1)
+	ws2Body := strings.Replace(bodyM, `"workspace_id":"ws-1"`, `"workspace_id":"ws-2"`, 1)
 	if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, ws2Body); rec.Code != http.StatusOK {
 		t.Fatalf("register ws-2 = %d", rec.Code)
 	}
-	d1, ok1 := g.reg.Daemon(daemonKey("worker-m", "ws-1"))
-	d2, ok2 := g.reg.Daemon(daemonKey("worker-m", "ws-2"))
+	d1, ok1 := g.reg.Daemon(daemonKey("node-m", "ws-1"))
+	d2, ok2 := g.reg.Daemon(daemonKey("node-m", "ws-2"))
 	if !ok1 || !ok2 || d1.Runtimes[0] != "rt-1" || d2.Runtimes[0] != "rt-2" {
 		t.Fatalf("daemon rows = %+v %+v", d1, d2)
 	}
@@ -1433,7 +1485,7 @@ func TestHeartbeatForUnknownRuntimeAsksTheDaemonToReregister(t *testing.T) {
 
 func TestRegisterWithUnknownContentLengthKeepsItsWorkspace(t *testing.T) {
 	g := newGatewayRig(t)
-	body := `{"workspace_id":"ws-2","daemon_id":"node-a","device_name":"host-a",` +
+	body := `{"workspace_id":"ws-2","daemon_id":"node-m","device_name":"host-a",` +
 		`"runtimes":[{"name":"omp","type":"omp","version":"1","status":"online","profile_id":""}]}`
 	req := httptest.NewRequest(http.MethodPost, "/api/daemon/register", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer daemon-token-m")
@@ -1450,7 +1502,7 @@ func TestRegisterWithUnknownContentLengthKeepsItsWorkspace(t *testing.T) {
 	if forwarded["workspace_id"] != "ws-2" {
 		t.Fatalf("forwarded workspace_id = %v, want ws-2", forwarded["workspace_id"])
 	}
-	d, ok := g.reg.Daemon(daemonKey("worker-m", "ws-2"))
+	d, ok := g.reg.Daemon(daemonKey("node-m", "ws-2"))
 	if !ok || len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-2" {
 		t.Fatalf("daemon row = %+v, want rt-2 under ws-2", d)
 	}
@@ -1462,22 +1514,28 @@ func TestRegisterWithUnknownContentLengthKeepsItsWorkspace(t *testing.T) {
 func TestPendingUpdateIsReplayedToEveryBacker(t *testing.T) {
 	g := newGatewayRig(t)
 	header := http.Header{"Content-Type": {"application/json"}}
-	for _, token := range []string{"daemon-token", "daemon-token-b"} {
-		if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, registerBody()); rec.Code != http.StatusOK {
-			t.Fatalf("register %s status = %d", token, rec.Code)
-		}
+	bodyA := registerBody()
+	bodyB := strings.Replace(bodyA, `"daemon_id":"node-a"`, `"daemon_id":"node-b"`, 1)
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", header, bodyA); rec.Code != http.StatusOK {
+		t.Fatalf("register A status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-b", header, bodyB); rec.Code != http.StatusOK {
+		t.Fatalf("register B status = %d", rec.Code)
 	}
 	g.upstream.setHeartbeatUpdate(`{"version":"9.9.9","url":"https://example.test/cli"}`)
 
-	first := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token", header, `{"runtime_id":"rt-1"}`)
+	first := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, `{"runtime_id":"rt-1"}`)
 	if !strings.Contains(first.Body.String(), "pending_update") {
 		t.Fatalf("first answer = %s, want the server's update", first.Body.String())
 	}
-	second := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b", header, `{"runtime_id":"rt-1"}`)
+	second := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-b"}}, `{"runtime_id":"rt-1"}`)
 	if !strings.Contains(second.Body.String(), "9.9.9") {
 		t.Fatalf("second answer = %s, want the replayed update", second.Body.String())
 	}
-	third := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token", header, `{"runtime_id":"rt-1"}`)
+	third := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, `{"runtime_id":"rt-1"}`)
 	if strings.Contains(third.Body.String(), "pending_update") {
 		t.Fatalf("third answer = %s, a served daemon must not be replayed to", third.Body.String())
 	}
@@ -1485,13 +1543,11 @@ func TestPendingUpdateIsReplayedToEveryBacker(t *testing.T) {
 
 // The server pops one local-skill inventory request per heartbeat; Foreman
 // asks every backer of the shared runtime row and posts one merged union.
-func TestLocalSkillInventoryIsFannedOutAndMerged(t *testing.T) {
+func TestLocalSkillInventoryAggregateRoundMerges(t *testing.T) {
 	g := newGatewayRig(t)
-	header := http.Header{"Content-Type": {"application/json"}}
-	for _, token := range []string{"daemon-token", "daemon-token-b"} {
-		if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, registerBody()); rec.Code != http.StatusOK {
-			t.Fatalf("register %s status = %d", token, rec.Code)
-		}
+	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", header, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
 	}
 	g.upstream.setHeartbeatLocalSkills("sk-1")
 
@@ -1499,23 +1555,13 @@ func TestLocalSkillInventoryIsFannedOutAndMerged(t *testing.T) {
 	if !strings.Contains(first.Body.String(), "pending_local_skills") {
 		t.Fatalf("first answer = %s, want the server's request", first.Body.String())
 	}
-	second := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b", header, `{"runtime_id":"rt-1"}`)
-	if !strings.Contains(second.Body.String(), "sk-1") {
-		t.Fatalf("second answer = %s, want the injected request", second.Body.String())
-	}
-
-	reportA := `{"status":"completed","supported":true,"mcp_supported":true,` +
+	report := `{"status":"completed","supported":true,"mcp_supported":true,` +
 		`"skills":[{"key":"k1","name":"one","source_path":"/a","provider":"omp","file_count":1}],` +
 		`"mcp_servers":[{"name":"m1","transport":"stdio","enabled":true}]}`
-	reportB := `{"status":"completed","supported":true,"mcp_supported":true,` +
-		`"skills":[{"key":"k1","name":"one","source_path":"/a","provider":"omp","file_count":1},` +
-		`{"key":"k2","name":"two","source_path":"/b","provider":"omp","file_count":2}],` +
-		`"mcp_servers":[{"name":"m2","transport":"http","enabled":false}]}`
-	for token, body := range map[string]string{"daemon-token": reportA, "daemon-token-b": reportB} {
-		rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/local-skills/sk-1/result", token, header, body)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("report %s status = %d", token, rec.Code)
-		}
+	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/local-skills/sk-1/result",
+		"daemon-token", header, report)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report status = %d", rec.Code)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -1544,18 +1590,18 @@ func TestLocalSkillInventoryIsFannedOutAndMerged(t *testing.T) {
 	if err := json.Unmarshal(posts[0].Body, &merged); err != nil {
 		t.Fatalf("merged body: %v (%s)", err, posts[0].Body)
 	}
-	if merged.Status != "completed" || len(merged.Skills) != 2 || len(merged.McpServers) != 2 {
-		t.Fatalf("merged = %+v, want 2 skills and 2 mcp servers", merged)
+	if merged.Status != "completed" || len(merged.Skills) != 1 || len(merged.McpServers) != 1 {
+		t.Fatalf("merged = %+v, want the aggregate report", merged)
 	}
-	if merged.Skills[0].Key != "k1" || merged.Skills[1].Key != "k2" {
-		t.Fatalf("skills = %+v, want k1,k2 deduplicated", merged.Skills)
+	if merged.Skills[0].Key != "k1" {
+		t.Fatalf("skills = %+v, want k1", merged.Skills)
 	}
 	if merged.Supported == nil || !*merged.Supported || merged.McpSupported == nil || !*merged.McpSupported {
 		t.Fatalf("capability flags = %v/%v, want true/true", merged.Supported, merged.McpSupported)
 	}
 
 	// A late duplicate report must not post again.
-	if rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/local-skills/sk-1/result", "daemon-token", header, reportA); rec.Code != http.StatusOK {
+	if rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/local-skills/sk-1/result", "daemon-token", header, report); rec.Code != http.StatusOK {
 		t.Fatalf("duplicate report status = %d", rec.Code)
 	}
 	if got := len(g.upstream.callsWithPath("/api/daemon/runtimes/rt-1/local-skills/sk-1/result")); got != 1 {

@@ -94,8 +94,8 @@ func newWSRig(t *testing.T) *wsRig {
 		t.Fatalf("daemonauth.Load: %v", err)
 	}
 	reg := registry.New()
-	reg.PutDaemon(registry.Daemon{ID: "worker-a@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
-	reg.PutDaemon(registry.Daemon{ID: "worker-b@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
+	reg.PutDaemon(registry.Daemon{ID: "node-a@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
+	reg.PutDaemon(registry.Daemon{ID: "node-b@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
 	disp := dispatch.New(dispatch.Config{}, reg, nopLease{}, nil)
 	server := New(Options{
 		Credentials: creds,
@@ -127,6 +127,11 @@ func (r *wsRig) dialAs(t *testing.T, token string) *websocket.Conn {
 	url := "ws" + strings.TrimPrefix(r.server.URL, "http") + "/api/daemon/ws?runtime_ids=rt-1"
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
+	if token == "daemon-token-b" {
+		header.Set("X-Daemon-Id", "node-b")
+	} else {
+		header.Set("X-Daemon-Id", "node-a")
+	}
 	header.Set("X-Client-Capabilities", "claim-poll-hints-v1,rpc-v1,skill-bundles-v1")
 	header.Set("X-Client-Version", "9.9.9")
 	conn, _, err := websocket.DefaultDialer.Dial(url, header)

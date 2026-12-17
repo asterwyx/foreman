@@ -10,10 +10,10 @@ import (
 	"github.com/tsic404/foreman/internal/daemonauth"
 )
 
-// daemonKey is the registry's per-workspace daemon identity. One resident
-// daemon serves every workspace its Foreman credential allows; each
-// (daemon, workspace) pair is a separate scheduling row because a task
-// belongs to exactly one workspace.
+// daemonKey is the registry's per-workspace physical daemon identity. One
+// resident daemon serves every workspace its Foreman credential allows; each
+// (declared daemon, workspace) pair is a separate scheduling row because a
+// task belongs to exactly one workspace.
 func daemonKey(daemonID, workspaceID string) string {
 	return daemonID + "@" + workspaceID
 }

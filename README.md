@@ -28,9 +28,9 @@ piece of protocol: task distribution.
   CLI update. Foreman does not inspect or re-encode task reports.
 - **Dispatch.** Foreman is the daemon that claims tasks upstream. It keeps a
   per-workspace queue, and when a resident daemon asks for work it hands over
-  one task chosen by **(issue, agent) affinity**: tasks of the same issue and
-  the same agent go to the same daemon while that daemon is alive and able to
-  run them.
+  one task chosen by **(issue, agent) or (chat session, agent) affinity**:
+  tasks of the same issue or chat and the same agent go to the same physical
+  daemon while that daemon is alive and able to run them.
 - **Registration is passthrough too.** A daemon's register request reaches the
   server under Foreman's daemon identity; Foreman pins `device_name` and the
   runtime display-name suffix to Foreman and observes the response to learn
@@ -60,9 +60,9 @@ forwarded. The dispatcher hands over at most one task per claim:
 
 - the task's runtime must be one of the runtime ids the daemon named;
 - a daemon that already holds a task receives nothing;
-- an **(issue, agent)** pair already pinned to a live, runtime-compatible
-  daemon waits for that daemon, even while it is busy — the point of the pin
-  is the daemon-local files and session state;
+- an **(issue, agent) or (chat session, agent)** pair already pinned to a live,
+  runtime-compatible daemon waits for that daemon, even while it is busy — the
+  point of the pin is the daemon-local files and session state;
 - if the pinned daemon is offline or does not serve the task's runtime, the
   task is handed to another eligible daemon and the pin moves with it;
 - a task with no issue id or no agent id has no affinity key and is handed to
@@ -271,8 +271,11 @@ while the strict form refuses it. Tokens are compared by SHA-256 digest in
 constant time and are never logged.
 
 The daemons' `server_url` points at Foreman, not at multica. Their own
-`daemon_id` is the name they call themselves; Foreman learns it from the
-registration body and uses the credential identity as its scheduling key.
+`daemon_id` is the name they call themselves and is Foreman's physical
+scheduling key: registration creates that daemon's row, and a claim names the
+same id. Bodyless heartbeats and reports do not identify a physical daemon, so
+they update the aggregate row only; a heartbeat also refreshes the liveness of
+the registered physical daemons that hold its runtime.
 
 ### Configuration
 
@@ -388,7 +391,7 @@ Registration is forwarded under Foreman's daemon identity, and the server keys
 a runtime row by `(workspace, daemon_id, provider, profile_id)`. Two daemons
 that declare the same provider and profile therefore share one upstream
 runtime id. That is harmless for dispatch — Foreman holds both daemons and its
-affinity decides which one runs a task — but:
+local physical rows and affinity decide which one runs a task — but:
 
 - a daemon's deregistration is a local decrement; the shared row is taken
   offline upstream only when its last online backer leaves;

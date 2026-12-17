@@ -16,9 +16,14 @@ import (
 // and forwards a deregister only for the runtimes that no online daemon holds
 // any more. A daemon serving several workspaces sends one request; the
 // runtimes are grouped by workspace so each upstream identity is used.
-func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
+func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, workspaceID string) {
 	if len(cred.Workspaces) == 0 {
 		writeError(w, http.StatusForbidden, "daemon credential has no workspace")
+		return
+	}
+	physicalID := requestDaemonID(r)
+	if physicalID == "" {
+		s.handleForward(w, r, cred, workspaceID)
 		return
 	}
 	body, ok := s.readBody(w, r, maxInspectBody)
@@ -37,11 +42,11 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 	}
 	if len(req.RuntimeIDs) == 0 {
 		for _, workspaceID := range cred.Workspaces {
-			daemonID := daemonKey(cred.DaemonID, workspaceID)
+			daemonID := daemonKey(physicalID, workspaceID)
 			s.reg.SetDaemonOffline(daemonID)
 			s.disp.DaemonOffline(r.Context(), daemonID)
 		}
-		s.log.Info("daemon.deregistered_all", "daemon_id", cred.DaemonID,
+		s.log.Info("daemon.deregistered_all", "daemon_id", physicalID,
 			"workspaces", cred.Workspaces)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
@@ -64,7 +69,7 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 	failed := false
 	for _, workspaceID := range order {
 		runtimeIDs := groups[workspaceID]
-		daemonID := daemonKey(cred.DaemonID, workspaceID)
+		daemonID := daemonKey(physicalID, workspaceID)
 		daemon, known := s.reg.RemoveDaemonRuntimes(daemonID, runtimeIDs)
 		for _, runtimeID := range runtimeIDs {
 			s.disp.RuntimeGone(r.Context(), daemonID, runtimeID)
@@ -138,7 +143,7 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 			continue
 		}
 		for _, workspaceID := range cred.Workspaces {
-			daemonID := daemonKey(cred.DaemonID, workspaceID)
+			daemonID := daemonKey(physicalID, workspaceID)
 			daemon, ok := s.reg.Daemon(daemonID)
 			if !ok || !daemon.HoldsRuntime(runtimeID) {
 				continue

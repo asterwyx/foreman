@@ -63,6 +63,7 @@ func localSkillListPath(path string) (runtimeID, requestID string, ok bool) {
 // active fan-out round is stored and answered locally; otherwise it is a
 // normal upstream report and is forwarded.
 func (s *Server) handleLocalSkillList(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, workspaceID, runtimeID, requestID string) {
+	physicalID := requestDaemonID(r)
 	if r.ContentLength > maxInspectBody {
 		// An inventory too large to inspect still belongs to a live request;
 		// the transparent path completes it from that daemon's list.
@@ -73,12 +74,12 @@ func (s *Server) handleLocalSkillList(w http.ResponseWriter, r *http.Request, cr
 	if !ok {
 		return
 	}
-	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	daemonID := daemonKey(physicalID, workspaceID)
 
 	key := skillRoundKey(workspaceID, runtimeID)
 	s.skillMu.Lock()
 	round := s.skillRounds[key]
-	if round != nil && round.requestID == requestID {
+	if round != nil && round.requestID == requestID && physicalID != "" {
 		if s.reg.DaemonHoldsRuntime(daemonID, runtimeID) {
 			if _, reported := round.results[daemonID]; !reported {
 				round.results[daemonID] = append(json.RawMessage(nil), body...)
@@ -119,7 +120,7 @@ func (s *Server) handleLocalSkillList(w http.ResponseWriter, r *http.Request, cr
 
 // startSkillRound registers the pending inventory request and snapshots its
 // online backers. A newer request for the same runtime supersedes an older one.
-func (s *Server) startSkillRound(cred daemonauth.Credential, workspaceID, runtimeID, requestID string) {
+func (s *Server) startSkillRound(physicalID, workspaceID, runtimeID, requestID string) {
 	identity, ok := s.identities[workspaceID]
 	if !ok {
 		return
@@ -129,7 +130,7 @@ func (s *Server) startSkillRound(cred daemonauth.Credential, workspaceID, runtim
 	for _, daemonID := range backers {
 		expected[daemonID] = struct{}{}
 	}
-	trigger := daemonKey(cred.DaemonID, workspaceID)
+	trigger := daemonKey(physicalID, workspaceID)
 	expected[trigger] = struct{}{}
 
 	key := skillRoundKey(workspaceID, runtimeID)
@@ -171,14 +172,14 @@ func (s *Server) startSkillRound(cred daemonauth.Credential, workspaceID, runtim
 
 // skillInjection answers the round's request id when this daemon still owes a
 // report.
-func (s *Server) skillInjection(cred daemonauth.Credential, workspaceID, runtimeID string) string {
+func (s *Server) skillInjection(physicalID, workspaceID, runtimeID string) string {
 	s.skillMu.Lock()
 	defer s.skillMu.Unlock()
 	round := s.skillRounds[skillRoundKey(workspaceID, runtimeID)]
 	if round == nil {
 		return ""
 	}
-	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	daemonID := daemonKey(physicalID, workspaceID)
 	if _, reported := round.results[daemonID]; reported {
 		return ""
 	}
